@@ -55,20 +55,22 @@ Other requirements:
   `DiscoverInstances`; A/AAAA records carry only the IP. SRV carries both, so ECS
   registers `AWS_INSTANCE_IPV4` + `AWS_INSTANCE_PORT`.
 
-## No container logs (on purpose)
+## Container logs via FireLens
+The `awslogs` driver connects to CloudWatch over IPv4 on a dual-stack task, and this
+subnet has no IPv4 egress, so the driver times out and the task never leaves PENDING
+(`ResourceInitializationError: failed to validate logger args`).
+Docker's `awslogs-endpoint` option would fix this, but ECS rejects it at registration
+(`ClientException: Log driver awslogs disallows options: awslogs-endpoint`). This is a
+long-standing request: https://github.com/aws/containers-roadmap/issues/73
 
-There is no `logConfiguration` on the task. On a dual-stack task the `awslogs`
-driver connects to CloudWatch over IPv4, and this subnet has no IPv4 egress, so
-the driver times out and the task never leaves PENDING
-(`ResourceInitializationError: failed to validate logger args`). Dropping the log
-config lets the task start. 
+Instead the task runs an `aws-for-fluent-bit` FireLens sidecar (`log_router`) whose
+`cloudwatch_logs` output sets `endpoint = logs.<region>.api.aws`, the CloudWatch Logs
+dual-stack endpoint, so log delivery works over IPv6 with no NAT or VPC endpoint.
+The sidecar image must also come from `ecr-public.aws.com`.
 
-AWS Please fix.
-
-If you want logs without a NAT gateway, add a **CloudWatch Logs dual-stack
-interface VPC endpoint** (~$7/mo) and put the `awslogs` config back. That keeps log
-traffic private and on IPv6.
-
+Logs land in the `/ecs/<name>` log group. The ECS console's **Logs** tab stays empty
+(container picker greyed out) because it only supports the `awslogs` driver; read the
+log group in CloudWatch instead. The sidecar costs a little task CPU/memory.
 ## Deploy
 
 Requires [OpenTofu](https://opentofu.org) and AWS credentials.

@@ -21,10 +21,28 @@ resource "aws_iam_role_policy_attachment" "execution" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-# Task role (app identity). Empty for the demo but wired up for convenience.
+# Task role (app identity). The FireLens sidecar uses it to write logs.
 resource "aws_iam_role" "task" {
   name               = "${var.name}-task"
   assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+}
+
+resource "aws_cloudwatch_log_group" "app" {
+  name              = "/ecs/${var.name}"
+  retention_in_days = 7
+}
+
+data "aws_iam_policy_document" "task_logs" {
+  statement {
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.app.arn}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "task_logs" {
+  name   = "logs"
+  role   = aws_iam_role.task.id
+  policy = data.aws_iam_policy_document.task_logs.json
 }
 
 # ---------------------------------------------------------------------------
@@ -73,9 +91,15 @@ resource "aws_ecs_task_definition" "app" {
       portMappings = [
         {
           containerPort = var.container_port
+          hostPort      = var.container_port
           protocol      = "tcp"
         }
       ]
+      # Explicit empty defaults: ECS returns these, and omitting them makes
+      # the task definition show a perpetual diff (forced replacement).
+      mountPoints    = []
+      systemControls = []
+      volumesFrom    = []
       # Write the static cost-estimate page, then run nginx. Avoids building a
       # custom image for the demo.
       entryPoint = ["/bin/sh", "-c"]
@@ -83,10 +107,39 @@ resource "aws_ecs_task_definition" "app" {
       environment = [
         { name = "INDEX_HTML", value = file("${path.module}/site/index.html") }
       ]
-      # No logConfiguration: the awslogs driver connects to CloudWatch over
-      # IPv4 on a dual-stack task, and this subnet has no IPv4 egress (no NAT).
-      # Dropping it lets the task start. For logs without a NAT, add a
-      # CloudWatch Logs dual-stack interface VPC endpoint (~$7/mo).
+      # FireLens routes stdout/stderr to the Fluent Bit sidecar, which ships to
+      # the CloudWatch Logs dual-stack endpoint (logs.<region>.api.aws, has AAAA)
+      # so it works on this IPv6-only subnet without a VPC endpoint or NAT.
+      logConfiguration = {
+        logDriver = "awsfirelens"
+        options = {
+          Name              = "cloudwatch_logs"
+          region            = var.region
+          endpoint          = "logs.${var.region}.api.aws"
+          log_group_name    = aws_cloudwatch_log_group.app.name
+          log_stream_prefix = "app/"
+          auto_create_group = "false"
+        }
+      }
+      dependsOn = [{ containerName = "log_router", condition = "START" }]
+    },
+    {
+      name      = "log_router"
+      image     = "ecr-public.aws.com/aws-observability/aws-for-fluent-bit:stable"
+      essential = false
+      # Defaults ECS fills in (user "0" is added for FireLens); see note above.
+      user           = "0"
+      environment    = []
+      mountPoints    = []
+      portMappings   = []
+      systemControls = []
+      volumesFrom    = []
+      firelensConfiguration = {
+        type    = "fluentbit"
+        options = { enable-ecs-log-metadata = "false" }
+      }
+      # Sidecar's own logs (useful for debugging delivery) go to stdout only
+      # when you add an awslogs config; there is no IPv6 path for that driver.
     }
   ])
 }
